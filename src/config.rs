@@ -621,6 +621,9 @@ make_config! {
         /// Purge incomplete SSO auth. |> Cron schedule of the job that cleans leftover auth in db due to incomplete SSO login.
         /// Defaults to daily. Set blank to disable this job.
         purge_incomplete_sso_auth: String, false,  def,   "0 20 0 * * *".to_owned();
+        /// Purge expired sends OTP |> Cron schedule of the job that cleans the sends email verification OTP.
+        /// Defaults to daily. Set blank to disable this job.
+        purge_sends_otp: String, false,  def,   "0 22 0 * * *".to_owned();
     },
 
     /// General settings
@@ -752,9 +755,9 @@ make_config! {
         /// Icon redirect code |> The HTTP status code to use for redirects to an external icon service.
         /// The supported codes are 301 (legacy permanent), 302 (legacy temporary), 307 (temporary), and 308 (permanent).
         /// Temporary redirects are useful while testing different icon services, but once a service
-        /// has been decided on, consider using permanent redirects for cacheability. The legacy codes
-        /// are currently better supported by the Bitwarden clients.
-        icon_redirect_code:     u16,    true,   def,    302;
+        /// has been decided on, consider using permanent redirects for cacheability. The Android app
+        /// doesn't follow a 302 for icons.
+        icon_redirect_code:     u16,    true,   def,    307;
         /// Positive icon cache expiry |> Number of seconds to consider that an already cached icon is fresh. After this period, the icon will be refreshed
         icon_cache_ttl:         u32,    true,   def,    2_592_000;
         /// Negative icon cache expiry |> Number of seconds before trying to download an icon that failed again.
@@ -787,6 +790,11 @@ make_config! {
         /// Disable authenticator time drifted codes to be valid |> Enabling this only allows the current TOTP code to be valid
         /// TOTP codes of the previous and next 30 seconds will be invalid.
         authenticator_disable_time_drift: bool, true, def, false;
+
+        /// Passkey login extra origins |> Origins that may log in with a passkey besides the vault and the official Chromium
+        /// extensions (Chrome Web Store, Edge and Opera add-ons), separated by commas. For Bitwarden clients with an origin
+        /// of their own, such as a self-built extension (`chrome-extension://<id>`) or an app (`android:apk-key-hash:<hash>`).
+        passkey_login_extra_origins:  String, true,   def,    String::new();
 
         /// Customize the enabled feature flags on the clients |> This is a comma separated list of feature flags to enable.
         experimental_client_feature_flags: String, false, def, String::new();
@@ -841,17 +849,17 @@ make_config! {
         /// Allowed connect-src (Know the risks!) |> Allows other domains for URLs which can be loaded using script interfaces like the Forwarded email alias feature
         allowed_connect_src:      String, true, def,    String::new();
 
-        /// Seconds between login requests |> Number of seconds, on average, between login and 2FA requests from the same IP address before rate limiting kicks in
+        /// Seconds between login requests |> Number of seconds, on average, between login and 2FA requests from the same IP address (IPv6: same /64) before rate limiting kicks in
         login_ratelimit_seconds:       u16, false, def, 60;
         /// Max burst size for login requests |> Allow a burst of requests of up to this size, while maintaining the average indicated by `login_ratelimit_seconds`. Note that this applies to both the login and the 2FA, so it's recommended to allow a burst size of at least 2
         login_ratelimit_max_burst:     u16, false, def, 10;
 
-        /// Seconds between unauthenticated requests |> Number of seconds, on average, between requests from the same IP address to any of the rate limited unauthenticated endpoints
+        /// Seconds between unauthenticated requests |> Number of seconds, on average, between requests from the same IP address (IPv6: same /64) to any of the rate limited unauthenticated endpoints
         unauthenticated_ratelimit_seconds:   u16, false, def, 60;
         /// Max burst size for unauthenticated requests |> Allow a burst of requests of up to this size, while maintaining the average indicated by `unauthenticated_ratelimit_seconds`. This is shared between several endpoints, so it needs to be more lenient than the login one
         unauthenticated_ratelimit_max_burst: u16, false, def, 50;
 
-        /// Seconds between admin login requests |> Number of seconds, on average, between admin requests from the same IP address before rate limiting kicks in
+        /// Seconds between admin login requests |> Number of seconds, on average, between admin requests from the same IP address (IPv6: same /64) before rate limiting kicks in
         admin_ratelimit_seconds:       u16, false, def, 300;
         /// Max burst size for admin login requests |> Allow a burst of requests of up to this size, while maintaining the average indicated by `admin_ratelimit_seconds`
         admin_ratelimit_max_burst:     u16, false, def, 3;
@@ -914,6 +922,8 @@ make_config! {
         sso_master_password_policy:     String, true,  option;
         /// Use SSO only for auth not the session lifecycle |> Use default Vaultwarden session lifecycle (Idle refresh token valid for 30days)
         sso_auth_only_not_session:      bool,   true,   def,    false;
+        /// Trusted Device Encryption (TDE) for SSO |> When enabled, SSO token responses include `TrustedDeviceOption` per Bitwarden Identity (`UserDecryptionOptions`). Requires clients that support TDE. See: https://bitwarden.com/help/sso-decryption-options/
+        sso_trusted_device_encryption:  bool,   true,   def,    false;
         /// Client cache for discovery endpoint. |> Duration in seconds (0 to disable). More details: https://github.com/dani-garcia/vaultwarden/wiki/Enabling-SSO-support-using-OpenId-Connect#client-cache
         sso_client_cache_expiration:    u32,    true,   def,    0;
         /// Log all tokens |> `LOG_LEVEL=debug` or `LOG_LEVEL=info,vaultwarden::sso=debug` is required
@@ -1116,6 +1126,18 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
         err!("`SIGNUPS_DOMAINS_WHITELIST` contains empty tokens");
     }
 
+    for origin in cfg.passkey_login_extra_origins.split(',').map(str::trim).filter(|o| !o.is_empty()) {
+        // A scheme and host (and port), or an opaque one for apps, without a path, query or fragment
+        let valid = Url::parse(origin.trim_end_matches('/')).is_ok_and(|url| {
+            url.query().is_none()
+                && url.fragment().is_none()
+                && (url.cannot_be_a_base() || url.path() == "/" || url.path().is_empty())
+        });
+        if !valid {
+            err!(format!("`PASSKEY_LOGIN_EXTRA_ORIGINS` contains an invalid origin: {origin}"));
+        }
+    }
+
     let org_creation_users = cfg.org_creation_users.trim().to_lowercase();
     if !(org_creation_users.is_empty() || org_creation_users == "all" || org_creation_users == "none")
         && org_creation_users.split(',').any(|u| !u.contains('@'))
@@ -1264,7 +1286,7 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
                     }
 
                     #[cfg(unix)]
-                    if nix::unistd::access(&path, nix::unistd::AccessFlags::X_OK).is_err() {
+                    if !which::sys::Sys::is_valid_executable(&which::sys::RealSys, &path).unwrap_or(false) {
                         err!(format!("sendmail command at `{path:?}` isn't executable"));
                     }
                 }
@@ -1379,6 +1401,10 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
 
     if !cfg.purge_incomplete_sso_auth.is_empty() && cfg.purge_incomplete_sso_auth.parse::<Schedule>().is_err() {
         err!("`PURGE_INCOMPLETE_SSO_AUTH` is not a valid cron expression")
+    }
+
+    if !cfg.purge_sends_otp.is_empty() && cfg.purge_sends_otp.parse::<Schedule>().is_err() {
+        err!("`PURGE_SENDS_OTP` is not a valid cron expression")
     }
 
     if cfg.login_ratelimit_seconds < 1 {
@@ -1540,37 +1566,46 @@ pub enum PathType {
 }
 
 // Official available feature flags can be found here:
-// Server (v2026.2.1): https://github.com/bitwarden/server/blob/0e42725d0837bd1c0dabd864ff621a579959744b/src/Core/Constants.cs#L135
-// Client (v2026.2.1): https://github.com/bitwarden/clients/blob/f96380c3138291a028bdd2c7a5fee540d5c98ba5/libs/common/src/enums/feature-flag.enum.ts#L12
-// Android (v2026.2.1): https://github.com/bitwarden/android/blob/6902c19c0093fa476bbf74ccaa70c9f14afbb82f/core/src/main/kotlin/com/bitwarden/core/data/manager/model/FlagKey.kt#L31
-// iOS (v2026.2.1): https://github.com/bitwarden/ios/blob/cdd9ba1770ca2ffc098d02d12cc3208e3a830454/BitwardenShared/Core/Platform/Models/Enum/FeatureFlag.swift#L7
+// Server (v2026.11.4): https://github.com/bitwarden/server/blob/36b47626c1d3924dc2f5a406aa2883f04359b94d/src/Core/Constants.cs#L132
+// Client (web-v2026.11.5): https://github.com/bitwarden/clients/blob/d1b0353cbc60759b0638baaf8b37241b436d3a7f/libs/common/src/enums/feature-flag.enum.ts#L12
+// Android (v2026.12.0): https://github.com/bitwarden/android/blob/ea356b94ff090bde8329fd0a73589deeff7b8d0e/core/src/main/kotlin/com/bitwarden/core/data/manager/model/FlagKey.kt#L31
+// iOS (v2026.12.0): https://github.com/bitwarden/ios/blob/081eafd8886c4a8b252cf8d306ce7784e5ebd940/BitwardenShared/Core/Platform/Models/Enum/FeatureFlag.swift#L7
+//
+// Flags include the clients they affect and the version range from when they were added to when they were removed, for
+// easier maintenance.
 pub const SUPPORTED_FEATURE_FLAGS: &[&str] = &[
     // Auth Team
-    "pm-5594-safari-account-switching",
-    "pm-32413-multi-client-password-management",
+    "pm-5594-safari-account-switching",          // Browser(2026.2.0-)
+    "pm-32413-multi-client-password-management", // Clients(2026.4.0-2026.11.0)
     // Autofill Team
-    "undetermined-cipher-scenario-logic",
-    "enable-basic-auth-response",
-    "fill-assist-targeting-rules",
-    "ssh-agent-v2",
-    "windows-desktop-autotype",
-    "windows-desktop-autotype-ga",
+    "undetermined-cipher-scenario-logic", // Browser(2026.2.0-2026.10.2)
+    "enable-basic-auth-response",         // Clients(2026.9.0-)
+    "fill-assist-targeting-rules",        // Clients(2026.4.0-2026.11.1), Mobile(2026.7.0-)
+    "ssh-agent-v2",                       // Desktop(2026.4.0-2026.9.0)
+    "ssh-ecdsa",                          // Clients(2026.6.0-)
+    "post-quantum-ssh-keys",              // Clients(unreleased)
+    "windows-desktop-autotype",           // Clients(2025.8.0-)
+    "windows-desktop-autotype-ga",        // Clients(2026.7.0-), Mobile(unreleased)
     // Key Management Team
-    "innovation-sprint-shared-unlock-part-2",
-    "biometrics-sdk-ipc",
-    "windows-native-credential-sync",
-    "macos-native-credential-sync",
-    "enable-account-encryption-v2-jit-password-registration",
-    "pm-27278-v2-password-registration",
+    "innovation-sprint-shared-unlock-part-2", // Clients(2026.6.0-)
+    "biometrics-sdk-ipc",                     // Clients(2026.6.0-2026.11.1)
+    "windows-native-credential-sync",         // Desktop(2026.8.0-)
+    "macos-native-credential-sync",           // Desktop(2025.1.0-)
+    "enable-account-encryption-v2-jit-password-registration", // Clients(2026.1.0-2026.11.1), Mobile(2026.5.0-)
+    "pm-27278-v2-password-registration",      // Clients(2026.6.4-2026.11.1), Mobile(2026.5.0-)
+    "p384-passkeys",                          // Clients(2026.11.1-), Mobile(2026.12.0-)
     // Mobile Team
-    "pm-34171-card-scanner",
+    "pm-34171-card-scanner", // Mobile(2026.4.1-)
     // Platform Team
-    "pm-30529-webauthn-related-origins",
-    "content-script-ipc-channel-framework",
-    // Tools Team: read by the clients up to 2026.10 and by the Android and iOS apps
-    "pm-31885-send-controls",
+    "pm-30529-webauthn-related-origins",    // Clients(2026.2.0-2026.9.3)
+    "content-script-ipc-channel-framework", // Browser(2026.2.0-)
+    // Tools Team
+    "pm-31885-send-controls", // Clients(2026.4.0-2026.10.4), Mobile(2026.7.1-)
     // Vault Team
-    "pm-32009-new-item-types",
+    "pm-31948-org-user-notification-banner", // Clients(2026.6.2-2026.8.1), iOS(2026.6.1-)
+    "pm-32009-new-item-types",               // Clients(2026.4.0-), Mobile(2026.5.0-)
+    "pm-20558-migrate-myvault-to-myitems",   // Clients(2025.12.1-2026.5.1), Mobile(2026.1.0-2026.11.0)
+    "pm-35928-premium-user-health-reports",  // Browser(2026.10.0-)
 ];
 
 #[derive(Clone, Copy, Serialize)]
@@ -1605,6 +1640,14 @@ impl Config {
         // Create merged config, config file overwrites env
         let mut overrides = Vec::new();
         let builder = env.merge(&usr, true, &mut overrides);
+
+        if builder.icon_blacklist_regex.is_some() || builder.icon_blacklist_non_global_ips.is_some() {
+            // We can't use warn! here because logging isn't setup yet.
+            println!(
+                "[DEPRECATED]: `ICON_BLACKLIST_REGEX` or `ICON_BLACKLIST_NON_GLOBAL_IPS` is set. Please use \
+                 `HTTP_REQUEST_BLOCK_REGEX` and `HTTP_REQUEST_BLOCK_NON_GLOBAL_IPS` instead."
+            );
+        }
 
         // Fill any missing with defaults
         let config = builder.build();
@@ -1902,6 +1945,7 @@ where
     reg!("email/send_emergency_access_invite", ".html");
     reg!("email/send_org_invite", ".html");
     reg!("email/send_single_org_removed_from_org", ".html");
+    reg!("email/sends_otp", ".html");
     reg!("email/smtp_test", ".html");
     reg!("email/sso_change_email", ".html");
     reg!("email/twofactor_email", ".html");
