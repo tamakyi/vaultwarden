@@ -4863,9 +4863,9 @@ dependencies = [
 
 [[package]]
 name = "sasso-core"
-version = "0.23.3"
+version = "0.23.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d96a82ae6cfbe1716de4f57628aea7b153d914ea39062174a5ff4ba65416e43"
+checksum = "e720401848ffee8e875b436dfe786fa6cd186e33038a71b696bd70cecd54fbae"
 
 [[package]]
 name = "schannel"
