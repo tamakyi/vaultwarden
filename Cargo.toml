@@ -254,7 +254,7 @@ which = "8.0.7"
 argon2 = "0.6.0"
 
 # Reading a password from the cli for generating the Argon2id ADMIN_TOKEN
-rpassword = "7.5.5"
+rpassword = "8.0.0"
 
 # Loading a dynamic CSS Stylesheet
 sasso-core = "0.23.3"
